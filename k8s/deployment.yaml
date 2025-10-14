@@ -1,0 +1,200 @@
+---
+# ConfigMap for environment variables
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: blockchain-indexer-config
+  namespace: default
+data:
+  GRPC_PORT: "50053"
+  HTTP_PORT: "8080"
+  RPC_URL: "http://besu-node1-service.besu-network.svc.cluster.local:8545"
+  PET_DID_REGISTRY_ADDRESS: "0xBF921f94Fd9eF1738bE25D8CeCFDFE2C822c81B0"
+  START_BLOCK: "0"
+  CHAIN_ID: "1337"
+  DB_HOST: "postgres-service"
+  DB_PORT: "5432"
+  DB_USER: "postgres"
+  DB_NAME: "blockchain_indexer"
+  DB_SSL_MODE: "disable"
+  SERVICE_VERSION: "1.0.0"
+  LOG_LEVEL: "info"
+
+---
+# Secret for sensitive data
+apiVersion: v1
+kind: Secret
+metadata:
+  name: blockchain-indexer-secret
+  namespace: default
+type: Opaque
+stringData:
+  DB_PASSWORD: "postgres"  # Change this in production
+
+---
+# Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: blockchain-indexer
+  namespace: default
+  labels:
+    app: blockchain-indexer
+    tier: backend
+spec:
+  replicas: 1  # Single replica to maintain event ordering
+  strategy:
+    type: Recreate  # Ensure only one pod runs at a time
+  selector:
+    matchLabels:
+      app: blockchain-indexer
+  template:
+    metadata:
+      labels:
+        app: blockchain-indexer
+        tier: backend
+    spec:
+      containers:
+      - name: indexer
+        image: blockchain-indexer:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 50053
+          name: grpc
+          protocol: TCP
+        - containerPort: 8080
+          name: http
+          protocol: TCP
+        envFrom:
+        - configMapRef:
+            name: blockchain-indexer-config
+        env:
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: blockchain-indexer-secret
+              key: DB_PASSWORD
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            cpu: 50m
+            memory: 64Mi
+        livenessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - "wget -q -O- http://localhost:8080/health || exit 1"
+          initialDelaySeconds: 30
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - "wget -q -O- http://localhost:8080/health || exit 1"
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 3
+          failureThreshold: 3
+      restartPolicy: Always
+
+---
+# Service for gRPC communication
+apiVersion: v1
+kind: Service
+metadata:
+  name: blockchain-indexer-service
+  namespace: default
+  labels:
+    app: blockchain-indexer
+spec:
+  type: ClusterIP
+  ports:
+  - port: 50053
+    targetPort: 50053
+    protocol: TCP
+    name: grpc
+  - port: 8080
+    targetPort: 8080
+    protocol: TCP
+    name: http
+  selector:
+    app: blockchain-indexer
+
+---
+# PostgreSQL StatefulSet (for development/testing)
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-service
+  namespace: default
+spec:
+  ports:
+  - port: 5432
+  selector:
+    app: postgres
+  clusterIP: None
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: default
+spec:
+  serviceName: postgres-service
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:13-alpine
+        ports:
+        - containerPort: 5432
+          name: postgres
+        env:
+        - name: POSTGRES_USER
+          value: postgres
+        - name: POSTGRES_PASSWORD
+          value: postgres
+        - name: POSTGRES_DB
+          value: blockchain_indexer
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        command:
+        - postgres
+        - -c
+        - shared_buffers=64MB
+        - -c
+        - max_connections=50
+        - -c
+        - work_mem=4MB
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: 200m
+            memory: 256Mi
+        volumeMounts:
+        - name: postgres-storage
+          mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+  - metadata:
+      name: postgres-storage
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      resources:
+        requests:
+          storage: 2Gi
